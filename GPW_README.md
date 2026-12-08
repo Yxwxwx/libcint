@@ -1,7 +1,7 @@
 # Standalone mixed GTO–PW integrals
 
 This libcint fork provides `libgpw` and `include/gpw.h`. It computes GTO–PW
-overlap, kinetic, nuclear attraction and dipole, and the mixed two-electron `gpgg` and
+overlap, kinetic, nuclear attraction, dipole and nuclear potential gradient, and the mixed two-electron `gpgg` and
 `gppg` integrals. The mixed kernels are in `src/gpw`, with libcint's original
 real Rys and Cartesian-to-spherical sources compiled into `libgpw`. No
 Mixed-GTO-PW checkout, C++ extension, BLAS or LAPACK is needed. As with ordinary
@@ -41,6 +41,7 @@ with gpw.prepare(mol) as opt:
     T = gpw.kin(mol, k, opt=opt)        # (nk, nao)
     V = gpw.nuc(mol, k, opt=opt)        # (nk, nao)
     D = gpw.dipole(mol, k, opt=opt)     # (nk, 3, nao), x/y/z position, no -e
+    G = gpw.nuc_grad(mol, k, opt=opt)   # (nk, 3, nao), +grad(V_nuc)
     H = T + V
     eri3 = gpw.gpgg(mol, k, opt=opt)    # (nk, nao, nao, nao)
     eri2 = gpw.gppg(mol, k, k, opt=opt) # (nk, nao, nao), zip pairs
@@ -159,6 +160,7 @@ ordering, including the common s/p factors and all contraction columns.
 | `kin` | `T_ak = <G_a | -∇²/2 | P_k> = (k²/2) S_ak` |
 | `nuc` | `V_ak = <G_a | -Σ_A Z_A/r_A | P_k>` for point nuclei |
 | `dipole` | `D_dak = <G_a | (r-O)_d | P_k>`, d = x, y, z; no electron-charge factor |
+| `nuc_grad` | `G_dak = <G_a | +∂_d V_nuc | P_k>`, d = x, y, z; no force minus sign |
 | `gpgg` | Chemists' `(G_a P_k | G_b G_c)` |
 | `gppg` | Chemists' `(G_a P_k | P_kp G_b)`; second PW is conjugated internally |
 
@@ -174,11 +176,11 @@ Coulomb sums. The operators are free-space operators.
 
 ## Native API and supported domain
 
-The eight single-wavevector symbols are
-`gpw_int1e_{ovlp,kin,nuc,dipole}_gp_{cart,sph}`. `gpw_int1e_batch` selects `GPW_OVLP`,
-`GPW_KIN`, `GPW_NUC` or `GPW_DIPOLE`. All take one real GTO shell index; there is no dummy PW
-shell. Existing `gpw_int2e_*` signatures are unchanged. See `include/gpw.h` and
-the executable C example/check `testsuite/gpw/smoke.c` for complete declarations.
+The ten single-wavevector symbols are
+`gpw_int1e_{ovlp,kin,nuc,dipole,nuc_grad}_gp_{cart,sph}`. `gpw_int1e_batch` selects `GPW_OVLP`,
+`GPW_KIN`, `GPW_NUC`, `GPW_DIPOLE` or `GPW_NUC_GRAD=5`. All take one real GTO shell index; there is no dummy PW
+shell. Existing `gpw_int2e_*` signatures are unchanged. See `include/gpw.h`
+for complete declarations and `examples/gpw_nuc_grad.py` for Python usage.
 
 Indices are `int32_t`; outputs are interleaved real/imaginary doubles. Capacity
 is measured in complex numbers. Within an AO axis, contraction precedes the
@@ -216,9 +218,57 @@ potential `-Z erf(sqrt(zeta) r)/r`; and point nuclei with fractional charge from
 `PTR_FRAC_CHARGE`. Integer charges use `abs(CHARGE_OF)`, as in libcint. Zero
 charge is a ghost; Gaussian `zeta=0` has libcint's point-nucleus meaning.
 Negative/nonfinite zeta, unknown nuclear models and invalid offsets are rejected.
-ECP contributions, spinors, derivative operators, periodic sums and nonzero
+ECP contributions, spinors, other derivative operators, periodic sums and nonzero
 `PTR_RANGE_OMEGA` are outside this API. The Python nuclear wrapper rejects ECP
-molecules; raw C callers must not substitute this operator for ECP integrals.
+molecules for both `nuc` and `nuc_grad`; raw C callers must not substitute these
+operators for ECP integrals or ECP gradients.
+
+### Nuclear potential gradient
+
+`nuc_grad(mol, k, **kwargs)` returns **`<AO|+grad(V_nuc)|PW>`** with
+`PW=exp(+i k.r)`. For point nuclei the operator is
+`+sum_A Z_A (r-C_A)/|r-C_A|^3`. The derivative acts only on the potential;
+it is not an AO derivative, `grad(V*PW)`, a nuclear-coordinate energy gradient,
+or a Pulay term. Gaussian sources return the gradient of their Gaussian
+potential, and sources without Gaussian basis functions also contribute.
+
+Shapes are `(3, nao)` for `k.shape == (3,)` and `(nk, 3, nao)` for `(nk, 3)`,
+including nk=0/1. `nuc_grad_by_shell(mol, (a,), k)` replaces nao with the
+shell AO count. Output is C-contiguous complex128 in x/y/z order. Native
+output is interleaved doubles with capacities measured in complex elements;
+workspace needs `3*ncart_shell`, including all contractions, also for spherical
+output. `cart`, `shls`, `pw_norm`, `volume`, and `opt` work as for `nuc`.
+Exactly one PW normalization factor is applied. The value does not depend on
+the common origin, but changing any env entry still invalidates an existing OPT.
+
+This is an additive ABI-1 extension. The Python wrapper continues to use old
+operators with an older ABI-1 library; calling a missing `nuc_grad` raises
+`NotImplementedError` with a rebuild instruction.
+
+The C kernel fuses integration by parts in the existing scaled nuclear Rys
+loop. With `D=A-C+ik/(2p)`, `q=tau²*s`, and moments at
+`m=ik/(2p)-q*D`, `v=(1-q)/(2p)`, it replaces direction d's moment by
+`-q*(2p*D_d*M_l + l*M_(l-1))`. The signed nuclear prefactor is unchanged.
+This equals `2p*V_(l+1)-l*V_(l-1)-ik_d*V_l` at the primitive level, with
+the original primitive normalization. All components share roots and moments;
+`floor((L+1)/2)+1` roots integrate the degree L+1 polynomial (one extra root
+for p/f/h). Combined exponent scaling retains the algebraic Coulomb tail even
+when the AO–PW overlap underflows. No numerical derivative or screening is used.
+
+Electron force/position acceleration uses **minus** this operator. With fixed
+nuclei, a local all-electron Hamiltonian and length-gauge coupling
+`+E(t)·sum_i r_i`, `d²<sum_i r_i>/dt² = -<sum_i grad(V_nuc)> - N E(t)`.
+For the physical electronic dipole `mu_e=-sum_i r_i`, the sign reverses:
+`d²mu_e/dt² = +<sum_i grad(V_nuc)> + N E(t)`. No laser field, electron-charge
+multiplier, spin factor, or extra acceleration sign is included in the integral.
+
+The example constructs GP and its Hermitian PG partner, transforms with
+`C.conj().T`, and combines GG and GP for continuum orbitals with both Gaussian
+and PW components. A general HHG expectation can also need PP; this feature
+does not provide that block or assume it vanishes. Tapered-PW envelopes belong
+to the application. A finite-basis double commutator need not equal a separately
+integrated local-gradient matrix. Time propagation, CAP analysis, spectral
+windows and published HHG spectra are outside this operator's validation.
 
 Check every C status: negative means failure. Validation failures leave output
 untouched; any failure after computation starts clears the entire requested
@@ -290,6 +340,37 @@ independent 80-digit s/s, p/p and third-derivative p/d references. Its
 on four threads with 2500 k points. Both are Python entry points.
 
 ## Validation
+
+The self-contained nuclear-gradient suite is present in this checkout:
+
+```sh
+OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 python testsuite/gpw/test_nuc_grad.py \
+  --library "$(realpath build/libgpw.so)" --report build/gpw_nuc_grad_validation.json
+```
+
+It checks closed s/p formulas, 75-digit direct Laplace integrals (representative
+95-digit/subdivision convergence checks), exact stock PySCF exponent splitting
+at k=0 for L=0…6, normalized polynomial amplitudes against `eval_gto`, fixed-source
+finite differences, all nuclear models, contractions, cart/sph, interfaces and
+native failure semantics. It rejects wrong signs, swapped components and the
+integration-by-parts formula missing `-ikV`. `--quick` explicitly skips the
+expensive Laplace and application contraction checks; it is not the full gate.
+Missing Python dependencies fail execution. CMake registers `gpw_nuc_grad` with
+`ENABLE_TEST=ON` and requires NumPy/PySCF/mpmath in that mode.
+
+`testsuite/gpw/benchmark_nuc_grad.py` runs fresh-process 1/2/4-thread checks,
+old-library and optional serial-library comparisons, and a 2,500-k H2O timing
+alongside nuc/dipole. See its `--help` for arguments. Reports include absolute
+library paths, SHA256, build IDs, seeds, allocation, errors and timings.
+
+**Historical tests unavailable:** at baseline `b7a6cfe`, this checkout lacks
+`testsuite/gpw/{smoke.c,test_int1e.py,test_dipole.py}` and
+`testsuite/{test_gpw_parallel.py,test_gpw_roots.py}`. Their descriptions and
+commands below record the historical validation; they cannot be run until those
+files are restored. CMake explicitly warns about absent registered tests and
+does not count them as passed. The new gradient suite and old-library snapshot
+comparisons do not claim to replace every historical test. The parent workspace's
+`tests/gpw_domain/check.py` remains available for the existing numerical domains.
 
 The dipole check uses direct real-space Gauss–Hermite quadrature of PySCF AO
 values on two grid orders, plus the Fourier derivative and origin-shift

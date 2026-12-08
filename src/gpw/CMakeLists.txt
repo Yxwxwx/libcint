@@ -45,24 +45,32 @@ install(TARGETS gpw LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES ${PROJECT_SOURCE_DIR}/include/gpw.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 if(ENABLE_TEST)
   enable_testing()
-  add_executable(gpw_smoke ../../testsuite/gpw/smoke.c)
-  target_include_directories(gpw_smoke PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_compile_options(gpw_smoke PRIVATE -UNDEBUG)
-  target_link_libraries(gpw_smoke PRIVATE gpw m)
-  add_test(NAME gpw_smoke COMMAND gpw_smoke)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/testsuite/gpw/smoke.c")
+    add_executable(gpw_smoke ../../testsuite/gpw/smoke.c)
+    target_include_directories(gpw_smoke PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_compile_options(gpw_smoke PRIVATE -UNDEBUG)
+    target_link_libraries(gpw_smoke PRIVATE gpw m)
+    add_test(NAME gpw_smoke COMMAND gpw_smoke)
+  else()
+    message(WARNING "Historical GPW smoke.c is absent; gpw_smoke is unavailable")
+  endif()
   execute_process(COMMAND ${PYTHON_EXECUTABLE} -c "import numpy, pyscf, mpmath"
     RESULT_VARIABLE gpw_python_status OUTPUT_QUIET ERROR_QUIET)
   if(gpw_python_status EQUAL 0)
-    add_test(NAME gpw_int1e COMMAND ${PYTHON_EXECUTABLE}
-      ${PROJECT_SOURCE_DIR}/testsuite/gpw/test_int1e.py --library $<TARGET_FILE:gpw>
-      --report ${PROJECT_BINARY_DIR}/gpw_int1e_validation.json)
-    set_tests_properties(gpw_int1e PROPERTIES ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
-    add_test(NAME gpw_dipole COMMAND ${PYTHON_EXECUTABLE}
-      ${PROJECT_SOURCE_DIR}/testsuite/gpw/test_dipole.py --library $<TARGET_FILE:gpw>
-      --report ${PROJECT_BINARY_DIR}/gpw_dipole_validation.json)
-    set_tests_properties(gpw_dipole PROPERTIES ENVIRONMENT
-      "PYTHONDONTWRITEBYTECODE=1;OMP_NUM_THREADS=4;OPENBLAS_NUM_THREADS=1")
+    foreach(op int1e dipole nuc_grad)
+      if(EXISTS "${PROJECT_SOURCE_DIR}/testsuite/gpw/test_${op}.py")
+        add_test(NAME gpw_${op} COMMAND ${PYTHON_EXECUTABLE}
+          ${PROJECT_SOURCE_DIR}/testsuite/gpw/test_${op}.py --library $<TARGET_FILE:gpw>
+          --report ${PROJECT_BINARY_DIR}/gpw_${op}_validation.json)
+        set_tests_properties(gpw_${op} PROPERTIES ENVIRONMENT
+          "PYTHONDONTWRITEBYTECODE=1;OMP_NUM_THREADS=4;OPENBLAS_NUM_THREADS=1")
+      elseif(op STREQUAL "nuc_grad")
+        message(FATAL_ERROR "Required GPW nuclear-gradient validation is missing")
+      else()
+        message(WARNING "Historical GPW test_${op}.py is absent; gpw_${op} is unavailable")
+      endif()
+    endforeach()
   else()
-    message(STATUS "GPW Python numerical test requires numpy, pyscf and mpmath; C smoke is available")
+    message(FATAL_ERROR "ENABLE_TEST with GPW requires Python numpy, pyscf and mpmath for nuclear-gradient validation")
   endif()
 endif()

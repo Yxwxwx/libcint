@@ -18,7 +18,7 @@ enum { GPW_SUCCESS=0, GPW_SCREENED=1, GPW_INPUT=-1, GPW_RANGE=-2,
        GPW_NUMERIC=-3, GPW_MEMORY=-4, GPW_WORKSPACE=-5, GPW_ABI=-6,
        GPW_STALE_OPT=-7 };
 enum { GPW_GPPG=2, GPW_GPGG=3 };
-enum { GPW_OVLP=1, GPW_KIN=2, GPW_NUC=3, GPW_DIPOLE=4 };
+enum { GPW_OVLP=1, GPW_KIN=2, GPW_NUC=3, GPW_DIPOLE=4, GPW_NUC_GRAD=5 };
 
 GPW_API int gpw_abi_version(void);
 GPW_API int gpw_integer_bytes(void);
@@ -28,7 +28,7 @@ GPW_API int gpw_opt_create(GPWOpt **opt, const int32_t *atm, int32_t natm,
     const int32_t *bas, int32_t nbas, const double *env, size_t nenv);
 GPW_API void gpw_opt_destroy(GPWOpt *opt);
 /* Capacity is in complex Cartesian shell elements, including operator components
- * (three for dipole); each workspace allocates three buffers of that capacity.
+ * (three for dipole/nuc_grad); each workspace allocates three buffers of that capacity.
  * A workspace belongs to one concurrent caller; an opt is immutable/shareable.
  * Parallel batches allocate private scratch per worker; workspace_bytes reports
  * only the caller's persistent allocation, not temporary worker allocations. */
@@ -81,8 +81,24 @@ GPW_API int gpw_int1e_dipole_gp_sph(double *out_ri, size_t out_ncomplex,
     const int32_t *atm, int32_t natm, const int32_t *bas, int32_t nbas,
     const double *env, size_t nenv, const GPWOpt *opt, GPWWorkspace *work);
 
+/* <G_a|partial_d V_nuc|exp(+i k.r)>, d=x,y,z, in atomic units.
+ * Positive potential gradient: +sum_A Z_A (r-C_A)/|r-C_A|^3 for point nuclei;
+ * Gaussian and fractional-charge models follow nuc. No ECP gradients.
+ * The derivative acts only on V, not the AO or PW; no force minus sign,
+ * electron-charge or laser-field factor is included. Independent of common origin.
+ * Output (3,nAO_shell), C order; workspace needs 3*ncart_shell complex elements.
+ * OPT still snapshots the entire env, including the unused common origin. */
+GPW_API int gpw_int1e_nuc_grad_gp_cart(double *out_ri, size_t out_ncomplex,
+    const int32_t shls[1], const double k[3],
+    const int32_t *atm, int32_t natm, const int32_t *bas, int32_t nbas,
+    const double *env, size_t nenv, const GPWOpt *opt, GPWWorkspace *work);
+GPW_API int gpw_int1e_nuc_grad_gp_sph(double *out_ri, size_t out_ncomplex,
+    const int32_t shls[1], const double k[3],
+    const int32_t *atm, int32_t natm, const int32_t *bas, int32_t nbas,
+    const double *env, size_t nenv, const GPWOpt *opt, GPWWorkspace *work);
+
 /* k is flat (count,3); output is (count,nAO_shell) for GPW_OVLP/KIN/NUC,
- * or (count,3,nAO_shell) for GPW_DIPOLE, including count=1.
+ * or (count,3,nAO_shell) for GPW_DIPOLE/NUC_GRAD, including count=1.
  * The same capacity, opt, workspace and failure rules as int2e_batch apply. */
 GPW_API int gpw_int1e_batch(double *out_ri, size_t out_ncomplex,
     int32_t op, int32_t cart, const int32_t shls[1], const double *k, size_t count,

@@ -5,7 +5,7 @@ All integral results are complex128. Passing one wavevector of shape (3,)
 returns no batch axis; passing (nk, 3) adds one leading batch axis. For
 gppg, that axis counts (k[i], kp[i]) pairs, not independent k and kp axes.
 The remaining axes always count Gaussian AOs: three for gpgg, two for gppg,
-and one for each one-electron integral. Dipole adds an x/y/z component axis
+and one for each one-electron integral. Dipole and nuc_grad add an x/y/z component axis
 immediately before the AO axis: (3, nao) or (nk, 3, nao).
 
 Common keyword arguments for the integral functions:
@@ -85,10 +85,10 @@ def library():
             if kind == 'gppg':
                 args.append(PDouble)
             signatures[f'gpw_int2e_{kind}_{rep}'] = (args + _env_args + [Handle, Handle], ct.c_int)
-    for op in ('ovlp', 'kin', 'nuc', 'dipole'):
+    for op in ('ovlp', 'kin', 'nuc', 'dipole', 'nuc_grad'):
         for rep in ('cart', 'sph'):
             # Older ABI-1 libraries remain usable for their existing operators.
-            if op == 'dipole' and not hasattr(lib, f'gpw_int1e_{op}_gp_{rep}'):
+            if op in ('dipole', 'nuc_grad') and not hasattr(lib, f'gpw_int1e_{op}_gp_{rep}'):
                 continue
             signatures[f'gpw_int1e_{op}_gp_{rep}'] = (
                 [PDouble, ct.c_size_t, PInt, PDouble] + _env_args + [Handle, Handle], ct.c_int)
@@ -235,14 +235,14 @@ def _evaluate(kind, mol, k, kp=None, *, shls=None, cart=None,
               pw_norm='bare', volume=None, opt=None):
     """Evaluate one integral kind and assemble its AO shell blocks.
 
-    ``kind`` is ovlp, kin, nuc, dipole, gpgg, or gppg. For gppg, ``k`` and ``kp``
+    ``kind`` is ovlp, kin, nuc, dipole, nuc_grad, gpgg, or gppg. For gppg, ``k`` and ``kp``
     must have identical shapes and are paired by position. ``shls`` selects
     one shell per AO axis; other options follow the module conventions.
 
     Returns:
         A complex128 AO array, with a leading batch axis only for batched
         wavevectors. The number of AO axes is one, three, or two for the
-        one-electron, gpgg, and gppg integrals, respectively. Dipole has an
+        one-electron, gpgg, and gppg integrals, respectively. Dipole/nuc_grad have an
         additional x/y/z axis immediately before its AO axis.
 
     Raises:
@@ -250,7 +250,7 @@ def _evaluate(kind, mol, k, kp=None, *, shls=None, cart=None,
         RuntimeError: The native GPW call fails or ``opt`` is stale.
     """
     rank = 3 if kind == 'gpgg' else 2 if kind == 'gppg' else 1
-    components = (3,) if kind == 'dipole' else ()
+    components = (3,) if kind in ('dipole', 'nuc_grad') else ()
     waves, single = _waves(k)
     other = None
     if rank == 2:
@@ -262,8 +262,8 @@ def _evaluate(kind, mol, k, kp=None, *, shls=None, cart=None,
         raise ValueError('cart must be True, False, or None')
     if opt is not None and (not isinstance(opt, Prepared) or opt._handle is None):
         raise ValueError('opt must be an open Prepared object')
-    if kind == 'nuc' and np.size(getattr(mol, '_ecpbas', [])):
-        raise ValueError('GPW nuclear attraction does not include ECP integrals')
+    if kind in ('nuc', 'nuc_grad') and np.size(getattr(mol, '_ecpbas', [])):
+        raise ValueError('GPW nuclear operators do not include ECP integrals')
     arrays, args = inputs(mol._atm, mol._bas, mol._env)
     atm, bas, env = arrays
     # Validate before sizing/allocating output, including empty batches.
@@ -290,11 +290,12 @@ def _evaluate(kind, mol, k, kp=None, *, shls=None, cart=None,
     out = np.empty((len(waves), *components, *shape), dtype=np.complex128)
     loc = np.concatenate(([0], np.cumsum(sizes)))
     lib = library()
-    if kind == 'dipole' and not hasattr(lib, 'gpw_int1e_dipole_gp_sph'):
-        raise NotImplementedError('dipole requires rebuilding libgpw with dipole support')
+    if kind in ('dipole', 'nuc_grad') and not all(
+            hasattr(lib, f'gpw_int1e_{kind}_gp_{rep}') for rep in ('cart', 'sph')):
+        raise NotImplementedError(f'{kind} requires rebuilding libgpw with {kind} support')
     handle = None if opt is None else opt._handle
     cart_sizes = [(int(l)+1)*(int(l)+2)//2*int(nc) for l, nc in bas[:, [1, 3]]]
-    capacity = 3 if kind == 'dipole' else 1
+    capacity = 3 if components else 1
     for size in ([cart_sizes[s] for s in shls] if shls is not None else
                  [max(cart_sizes, default=0)]*rank):
         capacity *= size
@@ -306,7 +307,7 @@ def _evaluate(kind, mol, k, kp=None, *, shls=None, cart=None,
             block = np.empty((len(waves), *components, *(int(sizes[s]) for s in shell)), dtype=np.complex128)
             common = (double_pointer(block), block.size)
             if rank == 1:
-                status = lib.gpw_int1e_batch(*common, {'ovlp': 1, 'kin': 2, 'nuc': 3, 'dipole': 4}[kind], int(cart),
+                status = lib.gpw_int1e_batch(*common, {'ovlp': 1, 'kin': 2, 'nuc': 3, 'dipole': 4, 'nuc_grad': 5}[kind], int(cart),
                     int_pointer(indices), double_pointer(waves), len(waves), *args, handle, workspace)
             else:
                 status = lib.gpw_int2e_batch(*common, rank, int(cart), int_pointer(indices),
@@ -405,6 +406,40 @@ def dipole(mol, k, **kwargs):
     return _evaluate('dipole', mol, k, **kwargs)
 
 
+def nuc_grad(mol, k, **kwargs):
+    """Compute ``<G_a|+grad(V_nuc)|P_k>`` with ``P_k = exp(+i k.r)``.
+
+    For point nuclei, the multiplicative operator is
+    ``+sum_A Z_A (r-C_A)/|r-C_A|**3``. The derivative acts only on the
+    potential, not on either basis function. Gaussian (including the zero
+    width point sentinel) and fractional-charge nuclei follow :func:`nuc`.
+    No electron-charge factor, force minus sign, or laser field is included.
+    Nuclear electron force is minus this operator. This is not an AO
+    derivative, nuclear-coordinate energy gradient, or Pulay derivative.
+
+    Args:
+        mol: PySCF Mole containing the Gaussian AOs and all nuclear sources.
+            Coordinates are in bohr internally; ECP molecules are rejected.
+        k: Real wavevector ``(3,)`` or batch ``(nk, 3)`` in bohr^-1.
+        **kwargs: Common ``cart``, ``shls``, ``pw_norm``, ``volume``, and
+            ``opt`` options. Exactly one PW normalization factor is applied.
+
+    Returns:
+        C-contiguous complex128 array ``(3, nao)`` for ``k.shape == (3,)``
+        or ``(nk, 3, nao)`` for a batch, including nk=0 and nk=1. Components
+        are x/y/z; ``shls=(a,)`` replaces nao with that shell's AO count.
+        The reverse PW–AO block is its Hermitian transpose. The value is
+        independent of the common origin, but changing any mol._env entry
+        still requires a fresh OPT because the cache snapshots the whole env.
+
+    Raises:
+        NotImplementedError: Rebuild libgpw to supply missing gradient symbols.
+        RuntimeError: A native numerical/input check fails or OPT is stale.
+        ValueError: An option is invalid, OPT is closed, or ECPs are present.
+    """
+    return _evaluate('nuc_grad', mol, k, **kwargs)
+
+
 def gpgg(mol, k, **kwargs):
     """Compute the chemists' two-electron integral ``(G_a P_k|G_b G_c)``.
 
@@ -496,6 +531,17 @@ def dipole_by_shell(mol, shls, k, **kwargs):
     see :func:`dipole` for the origin, sign and remaining options.
     """
     return dipole(mol, k, shls=shls, **kwargs)
+
+
+def nuc_grad_by_shell(mol, shls, k, **kwargs):
+    """Compute ``<G_a|+grad(V_nuc)|P_k>`` for the one shell in ``shls``.
+
+    ``shls=(a,)`` uses a zero-based GTO shell index. Returns C-contiguous
+    complex128 ``(3, n_a)`` for one wavevector or ``(nk, 3, n_a)`` for a
+    batch (including nk=0/1). See :func:`nuc_grad` for signs, units, nuclear
+    models, errors, and the remaining keyword options.
+    """
+    return nuc_grad(mol, k, shls=shls, **kwargs)
 
 
 def gpgg_by_shell(mol, shls, k, **kwargs):

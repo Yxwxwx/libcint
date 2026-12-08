@@ -393,12 +393,12 @@ static int integral_batch(double *out,size_t capacity,int32_t kind,int32_t op,in
     const double *env,size_t nenv,const GPWOpt *opt,GPWWorkspace *work) {
     int status=environment(atoms,natm,basis,nbas,env,nenv);
     if (status) return status;
-    if ((kind<1||kind>3)||(kind==1&&(op<GPW_OVLP||op>GPW_DIPOLE))||
+    if ((kind<1||kind>3)||(kind==1&&(op<GPW_OVLP||op>GPW_NUC_GRAD))||
         (cart!=0&&cart!=1)||!shls) return GPW_INPUT;
-    const int ncomp=kind==1&&op==GPW_DIPOLE?3:1;
-    if (ncomp==3) for (int d=0;d<3;++d)
+    const int ncomp=kind==1&&(op==GPW_DIPOLE||op==GPW_NUC_GRAD)?3:1;
+    if (kind==1 && op==GPW_DIPOLE) for (int d=0;d<3;++d)
         if (!isfinite(env[PTR_COMMON_ORIG+d])) return GPW_INPUT;
-    if (kind==1 && op==GPW_NUC) {
+    if (kind==1 && (op==GPW_NUC||op==GPW_NUC_GRAD)) {
         status=gpw_nuclei_check(atoms,natm,env,nenv);
         if (status) return status;
     }
@@ -538,6 +538,8 @@ GP(gpw_int1e_nuc_gp_cart,GPW_NUC,1)
 GP(gpw_int1e_nuc_gp_sph,GPW_NUC,0)
 GP(gpw_int1e_dipole_gp_cart,GPW_DIPOLE,1)
 GP(gpw_int1e_dipole_gp_sph,GPW_DIPOLE,0)
+GP(gpw_int1e_nuc_grad_gp_cart,GPW_NUC_GRAD,1)
+GP(gpw_int1e_nuc_grad_gp_sph,GPW_NUC_GRAD,0)
 
 #define GPGG(name,cart) \
 int name(double *out,size_t capacity,const int32_t shls[3],const double k[3], \

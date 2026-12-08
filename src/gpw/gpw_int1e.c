@@ -30,7 +30,7 @@ int gpw_one_electron(GPWWorkspace *work,const Shell *a,const double *k,int op,
     double k2=0,angle=0;
     for (int d=0;d<3;++d) { k2+=k[d]*k[d]; angle+=k[d]*a->center[d]; }
     if (!isfinite(k2)||!isfinite(angle)) return GPW_RANGE;
-    const int ncomp=op==GPW_DIPOLE?3:1;
+    const int ncomp=(op==GPW_DIPOLE||op==GPW_NUC_GRAD)?3:1;
     const size_t stride=(size_t)a->nf*a->nc;
     memset(work->a,0,ncomp*stride*sizeof(Z));
     if (op==GPW_KIN && k2==0) return 0;
@@ -39,7 +39,7 @@ int gpw_one_electron(GPWWorkspace *work,const Shell *a,const double *k,int op,
         Z shift[3],value[3][28]={{0}};
         for (int d=0;d<3;++d) shift[d]=I*(k[d]/p*.5);
         if (!isfinite(x)) return GPW_RANGE;
-        if (op!=GPW_NUC) {
+        if (op!=GPW_NUC && op!=GPW_NUC_GRAD) {
             Z m[3][8];
             for (int d=0;d<3;++d) moments(m[d],a->l+(op==GPW_DIPOLE),shift[d],.5/p);
             Z pref=pow(GPW_PI/p,1.5)*cexp(-x+I*angle)*a->sp;
@@ -57,7 +57,7 @@ int gpw_one_electron(GPWWorkspace *work,const Shell *a,const double *k,int op,
                 } else value[0][j]=pref*m[0][l[0]]*m[1][l[1]]*m[2][l[2]];
             }
         } else {
-            const int n=a->l/2+1;
+            const int n=(a->l+(op==GPW_NUC_GRAD))/2+1;
             for (int ia=0;ia<natm;++ia) {
                 const int32_t *atom=atoms+(size_t)ia*ATM_SLOTS;
                 double charge=atom[NUC_MOD_OF]==FRAC_CHARGE_NUC?
@@ -90,7 +90,17 @@ int gpw_one_electron(GPWWorkspace *work,const Shell *a,const double *k,int op,
                         moments(m[d],a->l,shift[d]-u*D[d],(1-u)*(.5/p));
                     for (int j=0;j<a->nf;++j) {
                         const int *l=a->powers[j];
-                        value[0][j]+=pref*w[root]*m[0][l[0]]*m[1][l[1]]*m[2][l[2]];
+                        if (op==GPW_NUC_GRAD) {
+                            for (int d=0;d<3;++d) {
+                                /* Fuse integration by parts before contraction to avoid
+                                 * subtracting large shifted-shell integrals. */
+                                Z v=-u*(2*p*D[d]*m[d][l[d]]+
+                                        (l[d]?l[d]*m[d][l[d]-1]:0));
+                                for (int axis=0;axis<3;++axis)
+                                    if (axis!=d) v*=m[axis][l[axis]];
+                                value[d][j]+=pref*w[root]*v;
+                            }
+                        } else value[0][j]+=pref*w[root]*m[0][l[0]]*m[1][l[1]]*m[2][l[2]];
                     }
                 }
             }
